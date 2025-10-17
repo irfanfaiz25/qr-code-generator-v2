@@ -109,7 +109,7 @@ async function generateQRWithLogo(data, logoBuffer, width = 300, height = 300) {
       const logo = await Jimp.read(logoBuffer);
 
       // Calculate maximum logo dimensions (60% of QR code size)
-      const maxLogoSize = Math.min(width, height) * 0.4;
+      const maxLogoSize = Math.min(width, height) * 0.3;
 
       // Get original logo dimensions
       const originalWidth = logo.bitmap.width;
@@ -141,7 +141,7 @@ async function generateQRWithLogo(data, logoBuffer, width = 300, height = 300) {
       newHeight = Math.max(newHeight, minSize);
 
       // Ensure maximum size constraints (don't exceed 50% of QR code)
-      const maxSize = Math.min(width, height) * 0.4;
+      const maxSize = Math.min(width, height) * 0.3;
       if (newWidth > maxSize) {
         newHeight = (newHeight * maxSize) / newWidth;
         newWidth = maxSize;
