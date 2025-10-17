@@ -16,13 +16,61 @@ app.use("/storage", express.static("storage")); // Serve static files from stora
 
 // Validation middleware untuk query params
 const validateQRParams = (req, res, next) => {
-  const { data } = req.query;
+  const { data, width, height, logo } = req.query;
 
+  // Validate required data parameter
   if (!data) {
     return res.status(400).json({
       status: "error",
       message: 'Parameter "data" is required',
     });
+  }
+
+  // Validate data length (QR codes have limits)
+  if (data.length > 2000) {
+    return res.status(400).json({
+      status: "error",
+      message: "Data too long. Maximum 2000 characters allowed.",
+    });
+  }
+
+  // Validate dimensions
+  if (width) {
+    const w = parseInt(width);
+    if (isNaN(w) || w < 100 || w > 2000) {
+      return res.status(400).json({
+        status: "error",
+        message: "Width must be between 100 and 2000 pixels",
+      });
+    }
+  }
+
+  if (height) {
+    const h = parseInt(height);
+    if (isNaN(h) || h < 100 || h > 2000) {
+      return res.status(400).json({
+        status: "error",
+        message: "Height must be between 100 and 2000 pixels",
+      });
+    }
+  }
+
+  // Validate logo URL if provided
+  if (logo) {
+    try {
+      const logoUrl = new URL(logo);
+      if (!["http:", "https:"].includes(logoUrl.protocol)) {
+        return res.status(400).json({
+          status: "error",
+          message: "Logo URL must use HTTP or HTTPS protocol",
+        });
+      }
+    } catch (error) {
+      return res.status(400).json({
+        status: "error",
+        message: "Invalid logo URL format",
+      });
+    }
   }
 
   next();
@@ -35,10 +83,61 @@ const DEFAULT_LOGO_URL =
 // Helper function untuk download logo
 async function downloadLogo(logoUrl) {
   try {
-    const response = await axios.get(logoUrl, { responseType: "arraybuffer" });
-    return Buffer.from(response.data);
+    const response = await axios.get(logoUrl, {
+      responseType: "arraybuffer",
+      timeout: 10000, // 10 second timeout
+      maxContentLength: 5 * 1024 * 1024, // 5MB max file size
+      maxRedirects: 3,
+      headers: {
+        "User-Agent": "QR-Generator/1.0",
+      },
+    });
+
+    // Validate content type
+    const contentType = response.headers["content-type"];
+    if (!contentType || !contentType.startsWith("image/")) {
+      console.log("Invalid content type for logo:", contentType);
+      return null;
+    }
+
+    // Validate file size
+    const buffer = Buffer.from(response.data);
+    if (buffer.length > 5 * 1024 * 1024) {
+      // 5MB limit
+      console.log("Logo file too large:", buffer.length);
+      return null;
+    }
+
+    // Validate that it's actually an image by trying to read it
+    try {
+      const testImage = await Jimp.read(buffer);
+      // Check reasonable dimensions
+      if (testImage.bitmap.width > 2000 || testImage.bitmap.height > 2000) {
+        console.log(
+          "Logo dimensions too large:",
+          testImage.bitmap.width,
+          "x",
+          testImage.bitmap.height
+        );
+        return null;
+      }
+      if (testImage.bitmap.width < 10 || testImage.bitmap.height < 10) {
+        console.log(
+          "Logo dimensions too small:",
+          testImage.bitmap.width,
+          "x",
+          testImage.bitmap.height
+        );
+        return null;
+      }
+    } catch (imageError) {
+      console.log("Invalid image format:", imageError.message);
+      return null;
+    }
+
+    return buffer;
   } catch (error) {
-    console.log("Failed to download logo, using default");
+    console.log("Failed to download logo:", error.message);
     // Return null to use default logo
     return null;
   }
@@ -47,38 +146,82 @@ async function downloadLogo(logoUrl) {
 // Helper function untuk create default logo
 async function createDefaultLogo() {
   try {
-    // Create a slightly rectangular logo to test flexible aspect ratio
-    const logo = new Jimp({ width: 120, height: 80, color: "#2563eb" });
-    const font = await Jimp.loadFont(Jimp.FONT_SANS_32_WHITE);
+    // Create a high-quality square logo for optimal QR integration
+    const logoSize = 100;
+    const logo = new Jimp({
+      width: logoSize,
+      height: logoSize,
+      color: "#1e40af",
+    });
 
-    // Add rounded corners effect
-    logo.scan(
-      0,
-      0,
-      logo.bitmap.width,
-      logo.bitmap.height,
-      function (x, y, idx) {
-        const radius = 10;
-        const distanceFromCorner = Math.min(
-          Math.min(x, logo.bitmap.width - x),
-          Math.min(y, logo.bitmap.height - y)
-        );
+    // Load font for text
+    const font = await Jimp.loadFont(Jimp.FONT_SANS_16_WHITE);
 
-        if (distanceFromCorner < radius) {
-          const cornerDistance = Math.sqrt(
-            Math.pow(Math.min(x, logo.bitmap.width - x) - radius, 2) +
-              Math.pow(Math.min(y, logo.bitmap.height - y) - radius, 2)
-          );
+    // Create gradient effect (simple top-to-bottom)
+    logo.scan(0, 0, logoSize, logoSize, function (x, y, idx) {
+      const gradientFactor = y / logoSize;
+      const baseColor = 0x1e40af; // Blue
+      const r = (baseColor >> 16) & 0xff;
+      const g = (baseColor >> 8) & 0xff;
+      const b = baseColor & 0xff;
 
-          if (cornerDistance > radius) {
-            this.bitmap.data[idx + 3] = 0; // Make transparent
-          }
+      // Darken towards bottom
+      const newR = Math.floor(r * (1 - gradientFactor * 0.3));
+      const newG = Math.floor(g * (1 - gradientFactor * 0.3));
+      const newB = Math.floor(b * (1 - gradientFactor * 0.3));
+
+      this.bitmap.data[idx] = newR;
+      this.bitmap.data[idx + 1] = newG;
+      this.bitmap.data[idx + 2] = newB;
+    });
+
+    // Add rounded corners with smooth edges
+    const radius = 12;
+    logo.scan(0, 0, logoSize, logoSize, function (x, y, idx) {
+      const corners = [
+        { cx: radius, cy: radius }, // top-left
+        { cx: logoSize - radius, cy: radius }, // top-right
+        { cx: radius, cy: logoSize - radius }, // bottom-left
+        { cx: logoSize - radius, cy: logoSize - radius }, // bottom-right
+      ];
+
+      for (const corner of corners) {
+        const dx = x - corner.cx;
+        const dy = y - corner.cy;
+        const distance = Math.sqrt(dx * dx + dy * dy);
+
+        // Check if point is in corner area and outside radius
+        const inCornerArea =
+          (x < radius || x > logoSize - radius) &&
+          (y < radius || y > logoSize - radius);
+
+        if (inCornerArea && distance > radius) {
+          this.bitmap.data[idx + 3] = 0; // Make transparent
         }
       }
-    );
+    });
 
-    // Add text
-    logo.print(font, 30, 24, "LOGO");
+    // Add "QR" text in center
+    const textWidth = Jimp.measureText(font, "QR");
+    const textHeight = Jimp.measureTextHeight(font, "QR", textWidth);
+    const textX = Math.round((logoSize - textWidth) / 2);
+    const textY = Math.round((logoSize - textHeight) / 2);
+
+    logo.print(font, textX, textY, "QR");
+
+    // Add subtle border for better definition
+    logo.scan(0, 0, logoSize, logoSize, function (x, y, idx) {
+      const isEdge =
+        x === 0 || x === logoSize - 1 || y === 0 || y === logoSize - 1;
+      const alpha = this.bitmap.data[idx + 3];
+
+      if (isEdge && alpha > 0) {
+        // Darken edge pixels
+        this.bitmap.data[idx] = Math.floor(this.bitmap.data[idx] * 0.7);
+        this.bitmap.data[idx + 1] = Math.floor(this.bitmap.data[idx + 1] * 0.7);
+        this.bitmap.data[idx + 2] = Math.floor(this.bitmap.data[idx + 2] * 0.7);
+      }
+    });
 
     return await logo.getBuffer("image/png");
   } catch (error) {
@@ -90,11 +233,14 @@ async function createDefaultLogo() {
 // Helper function untuk generate QR dengan logo
 async function generateQRWithLogo(data, logoBuffer, width = 300, height = 300) {
   try {
-    // Generate QR code
+    // Generate QR code with HIGH error correction for better logo compatibility
     const qrBuffer = await QRCode.toBuffer(data, {
       width: width,
       height: height,
       margin: 2,
+      errorCorrectionLevel: "H", // High error correction (30% recovery)
+      type: "png",
+      quality: 0.92,
       color: {
         dark: "#000000",
         light: "#FFFFFF",
@@ -108,8 +254,9 @@ async function generateQRWithLogo(data, logoBuffer, width = 300, height = 300) {
       // Load logo
       const logo = await Jimp.read(logoBuffer);
 
-      // Calculate maximum logo dimensions (60% of QR code size)
-      const maxLogoSize = Math.min(width, height) * 0.3;
+      // Calculate optimal logo size (15% of QR code for better scanability)
+      const qrSize = Math.min(width, height);
+      const maxLogoSize = Math.floor(qrSize * 0.15);
 
       // Get original logo dimensions
       const originalWidth = logo.bitmap.width;
@@ -120,46 +267,83 @@ async function generateQRWithLogo(data, logoBuffer, width = 300, height = 300) {
 
       let newWidth, newHeight;
 
-      // Resize while maintaining aspect ratio
+      // Calculate new dimensions while maintaining aspect ratio
       if (aspectRatio > 1) {
         // Landscape: width > height
         newWidth = maxLogoSize;
-        newHeight = maxLogoSize / aspectRatio;
+        newHeight = Math.round(maxLogoSize / aspectRatio);
       } else if (aspectRatio < 1) {
         // Portrait: height > width
         newHeight = maxLogoSize;
-        newWidth = maxLogoSize * aspectRatio;
+        newWidth = Math.round(maxLogoSize * aspectRatio);
       } else {
         // Square: width = height
         newWidth = maxLogoSize;
         newHeight = maxLogoSize;
       }
 
-      // Ensure minimum size constraints
-      const minSize = 20; // minimum 20px
+      // Ensure minimum size constraints for visibility
+      const minSize = 24;
       newWidth = Math.max(newWidth, minSize);
       newHeight = Math.max(newHeight, minSize);
 
-      // Ensure maximum size constraints (don't exceed 50% of QR code)
-      const maxSize = Math.min(width, height) * 0.3;
-      if (newWidth > maxSize) {
-        newHeight = (newHeight * maxSize) / newWidth;
-        newWidth = maxSize;
+      // Ensure maximum size constraints for scanability
+      const absoluteMaxSize = Math.floor(qrSize * 0.2);
+      if (newWidth > absoluteMaxSize) {
+        newHeight = Math.round((newHeight * absoluteMaxSize) / newWidth);
+        newWidth = absoluteMaxSize;
       }
-      if (newHeight > maxSize) {
-        newWidth = (newWidth * maxSize) / newHeight;
-        newHeight = maxSize;
+      if (newHeight > absoluteMaxSize) {
+        newWidth = Math.round((newWidth * absoluteMaxSize) / newHeight);
+        newHeight = absoluteMaxSize;
       }
 
-      // Resize logo with calculated dimensions
-      logo.resize({ w: Math.round(newWidth), h: Math.round(newHeight) });
+      // Resize logo with calculated dimensions using high quality
+      logo.resize({
+        w: Math.round(newWidth),
+        h: Math.round(newHeight),
+        mode: Jimp.RESIZE_LANCZOS3, // High quality resize
+      });
 
-      // Calculate center position
-      const x = Math.round((qrImage.bitmap.width - logo.bitmap.width) / 2);
-      const y = Math.round((qrImage.bitmap.height - logo.bitmap.height) / 2);
+      // Create white background circle/square for logo contrast
+      const backgroundSize = Math.max(newWidth, newHeight) + 8; // 4px padding on each side
+      const background = new Jimp({
+        width: backgroundSize,
+        height: backgroundSize,
+        color: "#FFFFFF",
+      });
 
-      // Composite logo onto QR code
-      qrImage.composite(logo, x, y);
+      // Create rounded background for better aesthetics
+      background.scan(
+        0,
+        0,
+        backgroundSize,
+        backgroundSize,
+        function (x, y, idx) {
+          const centerX = backgroundSize / 2;
+          const centerY = backgroundSize / 2;
+          const radius = backgroundSize / 2;
+          const distance = Math.sqrt(
+            Math.pow(x - centerX, 2) + Math.pow(y - centerY, 2)
+          );
+
+          if (distance > radius) {
+            this.bitmap.data[idx + 3] = 0; // Make transparent (rounded corners)
+          }
+        }
+      );
+
+      // Center logo on background
+      const logoX = Math.round((backgroundSize - newWidth) / 2);
+      const logoY = Math.round((backgroundSize - newHeight) / 2);
+      background.composite(logo, logoX, logoY);
+
+      // Calculate center position for the background on QR code
+      const bgX = Math.round((qrImage.bitmap.width - backgroundSize) / 2);
+      const bgY = Math.round((qrImage.bitmap.height - backgroundSize) / 2);
+
+      // Composite background with logo onto QR code
+      qrImage.composite(background, bgX, bgY);
     }
 
     return await qrImage.getBuffer("image/png");
